@@ -155,6 +155,7 @@
       [f.left, f.right, f.ref].forEach((x) => { if (x) lastUse[x] = idx; });
     });
   }
+  const net = { clips: 0, bytes: 0, busy_ms: 0, inflight: 0, since: 0 };       // download totals, for the debug corner only
   function fetchBlob(file) {
     if (location.protocol === 'file:') return Promise.resolve(null);
     let attempt = 0;
@@ -166,7 +167,10 @@
       if (attempt >= 3) throw e;
       return sleep(300 * attempt).then(once);
     });
-    return once();
+    if (net.inflight === 0) net.since = performance.now();
+    net.inflight += 1;
+    const settle = () => { net.inflight -= 1; if (net.inflight === 0) net.busy_ms += performance.now() - net.since; };
+    return once().then((b) => { net.clips += 1; net.bytes += b.size; settle(); return b; }, (e) => { settle(); throw e; });
   }
   function getBlob(file) {
     if (!blobCache.has(file)) {
@@ -235,6 +239,31 @@
       if (v.readyState >= 4) fin(null);
     }));
   }
+  /* Run a clip's decoder once, out of sight, and leave the clip paused on frame 0. The first play() of a <video> is slow
+     on iOS, because the decoder starts only then. Paying that here, while the previous trial is still on screen, lets
+     the clips of the next trial start at once and together. */
+  function prime(v) {
+    return new Promise((resolve) => {
+      let done = false;
+      let poll = 0;
+      const rewind = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(guard);
+        clearInterval(poll);
+        try { v.pause(); } catch (e) { /* ignore */ }
+        if (v.currentTime === 0) { resolve(); return; }
+        const fin = () => { v.removeEventListener('seeked', fin); clearTimeout(to); resolve(); };
+        const to = setTimeout(fin, 1500);
+        v.addEventListener('seeked', fin);
+        try { v.currentTime = 0; } catch (e) { fin(); }
+      };
+      const guard = setTimeout(rewind, 3000);                 // never hold a trial up for this
+      let p;
+      try { p = v.play(); } catch (e) { p = Promise.reject(e); }
+      (p || Promise.resolve()).then(() => { poll = setInterval(() => { if (v.currentTime > 0.02) rewind(); }, 10); }, rewind);
+    });
+  }
   function freeVideo(v) {
     try { v.pause(); } catch (e) { /* ignore */ }
     if (v.parentNode) v.parentNode.removeChild(v);
@@ -243,7 +272,7 @@
     try { v.load(); } catch (e) { /* ignore */ }
     if (url) URL.revokeObjectURL(url);
   }
-  /* Build the <video> elements of trial `idx` ahead of time, so they are decoded and ready when the trial starts. */
+  /* Build the <video> elements of trial `idx` ahead of time and warm them up, so they are ready when the trial starts. */
   function prepare(idx) {
     if (!session || idx >= session.plan.length) return null;
     if (!prepared.has(idx)) {
@@ -256,7 +285,8 @@
           res.forEach((r) => { if (r.status === 'fulfilled') freeVideo(r.value); });
           throw failed.reason;
         }
-        return { left: res[0].value, right: res[1].value, ref: f.ref ? res[2].value : null, files: f };
+        const out = { left: res[0].value, right: res[1].value, ref: f.ref ? res[2].value : null, files: f };
+        return Promise.all([out.left, out.right, out.ref].filter(Boolean).map(prime)).then(() => out);
       });
       prepared.set(idx, p);
       p.catch(() => { /* reported by whoever awaits it */ });
@@ -631,7 +661,7 @@
     const tStart = performance.now();
     const c = { idx: idx, group: null, started: false, enabled: false, responded: false, respond: null, wake: null, failing: false, tEnabled: null,
                 hidden_count: 0, hidden_ms: 0, hiddenAt: document.hidden ? tStart : null, resize_count: 0, blocked_ms: 0, blockedAt: null,
-                early: 0, load_retries: 0, video_errors: 0 };
+                early: 0, load_retries: 0, video_errors: 0, ready_ms: null, shown_ms: null };
     cur = c;
     syncPause();
 
@@ -649,6 +679,7 @@
     stageMsg('');
     prepared.delete(idx);
     const loadWait = performance.now() - tStart;
+    c.ready_ms = loadWait;
     $('#box-left').appendChild(prep.left);
     $('#box-right').appendChild(prep.right);
     if (prep.ref) $('#box-ref').appendChild(prep.ref);
@@ -685,6 +716,8 @@
     });
     await startGroup(c);
     const tPlay = c.group.S.first_playback_at;
+    c.shown_ms = tPlay - tStart;
+    setTimeout(() => prepare(idx + 1), 500);    // the next trial's clips: built and warmed up while this one plays
     let poll = 0;
     if (MINVIEW_S !== null) poll = setInterval(() => { if (c.group.stats().view_ms >= MINVIEW_S * 1000) enable(); }, 50);
 
@@ -734,7 +767,7 @@
     await sleep(120);
     vids.forEach(freeVideo);
     clearBoxes();
-    prepare(idx + 1);                           // only now: nothing else is decoded while the clips of a trial play
+    prepare(idx + 1);                           // (already done unless the answer came within half a second)
     btnL.classList.remove('chosen');
     btnR.classList.remove('chosen');
     $('#progress').firstElementChild.style.width = (100 * (idx + 1) / n) + '%';
@@ -777,17 +810,19 @@
     const log = [];
     let seen = -1;
     setInterval(() => {
-      let line = 'no trial';
       if (cur && cur.group) {
         const st = cur.group.stats();
-        line = 'trial ' + (cur.idx + 1) + ' ' + (layout ? layout.name + ' ' + layout.w + 'x' + layout.h : '') + ' dpr ' + window.devicePixelRatio +
-               ' | start passes ' + st.start_passes + ', first pass ' + r1(st.first_pass_offset_ms) + ' ms apart, shown at ' + r1(st.max_start_offset_ms) + ' ms' +
-               ' | resyncs ' + st.hard_resyncs + ' drift max ' + r1(st.max_drift_ms) + ' ms rate fixes ' + st.rate_corrections +
-               ' | stalls ' + st.stall_events + ' dropped ' + st.dropped_frames + '/' + st.total_frames + ' loops ' + st.loops_watched.toFixed(1);
         if (cur.idx !== seen) { seen = cur.idx; log.unshift(''); }
-        log[0] = line;
+        log[0] = 'trial ' + (cur.idx + 1) + ' ' + (layout ? layout.name + ' ' + layout.w + 'x' + layout.h : '') +
+                 ' | clips ready after ' + Math.round(cur.ready_ms || 0) + ' ms, shown after ' + (cur.shown_ms === null ? '...' : Math.round(cur.shown_ms) + ' ms') +
+                 ' | start passes ' + st.start_passes + ' apart ' + JSON.stringify(st.last_pass_offsets_ms) + ' ms, covered ' + Math.round(st.last_cover_ms || 0) + ' ms' +
+                 ' | resyncs ' + st.hard_resyncs + ' drift max ' + r1(st.max_drift_ms) + ' ms rate fixes ' + st.rate_corrections +
+                 ' | stalls ' + st.stall_events + ' dropped ' + st.dropped_frames + '/' + st.total_frames + ' loops ' + st.loops_watched.toFixed(1);
       }
-      panel.textContent = 'DEBUG ' + window.innerWidth + 'x' + window.innerHeight + (TOUCH ? ' touch' : '') + '\n' + log.slice(0, 4).join('\n');
+      const busy = net.busy_ms + (net.inflight ? performance.now() - net.since : 0);
+      panel.textContent = 'DEBUG ' + window.innerWidth + 'x' + window.innerHeight + ' dpr ' + window.devicePixelRatio + (TOUCH ? ' touch' : '') +
+                          ' | downloaded ' + net.clips + '/' + Object.keys(lastUse).length + ' clips, ' + (net.bytes / 1e6).toFixed(1) + ' MB' +
+                          (busy > 500 ? ' at about ' + (net.bytes * 8 / busy / 1000).toFixed(1) + ' Mbit/s' : '') + '\n' + log.slice(0, 4).join('\n');
     }, 250);
   }
 

@@ -17,8 +17,9 @@ https://martintangell.github.io/MLPref/.
 58 trials, clips of 4.44 s at 960 x 540. All clips of a trial start together and loop together; the answer buttons
 unlock after one full loop. Trial order and sides are drawn per participant.
 
-The clips of a trial stay covered until they are confirmed to run together: if they start more than 45 ms apart
-(a decoder that starts late, as on iOS), they are started again behind the cover, up to four times.
+Each clip's decoder is run once ahead of time, while the previous trial is on screen, because the first play of a
+video is slow on iOS. The clips of a trial then stay covered until they are confirmed to run together: if they
+start more than 60 ms apart they are started again behind the cover, up to three passes.
 
 Phones: a phone held upright is asked to turn sideways; the study continues as soon as it is in landscape. A
 viewport lower than 500 px gets a tighter layout. A window that is too small on a computer is asked to be enlarged.
@@ -43,7 +44,8 @@ key to the clip names. Do not rename or replace clips by hand.
 Add `?test=1` to the address: the page runs normally, sends nothing, and shows the CSV on the last screen.
 With `?test=1` only, `&minview=0.3` unlocks the buttons after 0.3 s (to click through quickly), `&seed=abc` fixes the
 randomisation, `&order=mixed` shows one shuffled list instead of two parts, and `&debug=1` prints playback numbers
-(start passes, offsets between the clips, stalls) in a corner.
+(how long the clips took to be ready and shown, start passes, offsets between the clips, stalls, download speed)
+in a corner.
 
 Locally:
 

@@ -10,7 +10,8 @@
  *             can lag by hundreds of ms while its decoder starts (iOS Safari), so the clips of a trial would start
  *             raggedly and then be reset. The first start, and every start after an interruption, therefore runs
  *             behind covers ('cover' events): if the clips do not start within `startTolMs` of each other they are
- *             started again, now warm, up to `maxStartPasses` times, and only then shown.
+ *             started again, now warm, up to `maxStartPasses` times, and only then shown. (The page also runs each
+ *             clip's decoder once ahead of time, so that normally the first pass is already together.)
  *   loop      when the clips end (all of them, or 120 ms after the first) they are paused, sought to 0 and started
  *             together again, so an offset can never accumulate over loops.
  *   drift     every display frame the followers' currentTime is compared with the leader's (the first clip). The
@@ -32,13 +33,14 @@
   function SyncGroup(videos, opts) {
     this.videos = videos.slice();
     this.o = Object.assign({ fps: 25, frames: 111, deadbandMs: 2, gain: 6, maxRateDelta: 0.25, hardMs: 200, settleMs: 400,
-                             endGraceMs: 120, stallMs: 250, stallRestartMs: 2000, startTolMs: 45, maxStartPasses: 4,
+                             endGraceMs: 120, stallMs: 250, stallRestartMs: 2000, startTolMs: 60, maxStartPasses: 3,
                              onLoop: null, onEvent: null }, opts || {});
     this.duration = this.o.frames / this.o.fps;
     this.state = 'idle';                       // idle | starting | playing | restarting | paused | destroyed
     this.S = { loops_completed: 0, loops_started: 0, hard_resyncs: 0, rate_corrections: 0, waiting_events: 0, stalled_events: 0,
                error_events: 0, stall_events: 0, stall_ms: 0, max_drift_ms: 0, sum_abs_drift_ms: 0, n_drift: 0, max_start_offset_ms: 0,
                view_ms: 0, pauses: 0, paused_ms: 0, play_rejections: 0, start_passes: 0, first_pass_offset_ms: null,
+               last_pass_offsets_ms: [], last_cover_ms: null,
                first_playback_at: null, last_start_latency_ms: null };
     this._ema = this.videos.map(() => null);
     this._raf = 0;
@@ -154,12 +156,15 @@
     this.state = this.S.first_playback_at === null ? 'starting' : 'restarting';
     this._endSeenAt = null;
     this._emit('cover', { on: true });
-    let passes = 0;
+    const t0 = now();
+    const offsets = [];
     const pass = () => self._startAll(gen).then((r) => {
-      passes += 1;
+      offsets.push(Math.round(r.off));
       self.S.start_passes += 1;
       if (self.S.first_pass_offset_ms === null) self.S.first_pass_offset_ms = r.off;
-      if (r.off > o.startTolMs && passes < o.maxStartPasses) return pass();
+      if (r.off > o.startTolMs && offsets.length < o.maxStartPasses) return pass();
+      self.S.last_pass_offsets_ms = offsets;       // what is left after the last pass is steered out by the drift control
+      self.S.last_cover_ms = r.t - t0;
       self._begin(why, r);
       self._emit('cover', { on: false });
       return undefined;
