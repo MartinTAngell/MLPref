@@ -10,6 +10,7 @@
  *   with ?test=1 only:   &seed=<text>            fix the randomisation (trial order and sides)
  *                        &order=blocked|mixed    two parts (default) or one shuffled list
  *                        &minview=<seconds>      unlock the buttons after this much playback instead of one full loop
+ *                        &debug=1                show playback numbers (start passes, offsets, stalls) in a corner
  */
 (function () {
   'use strict';
@@ -23,7 +24,9 @@
   const STORE_VERSION = 2;
   const RECORD_DIAGNOSTICS = false;          // true adds browser and playback details to the saved data (see DIAG_* below).
                                              // Off because the consent form lists only responses, response times and window size.
-  const MIN_CLIP_W = 320;                    // below this clip width the page asks for a larger window instead of showing tiny clips
+  const MIN_CLIP_W = 320;                    // below this clip width (CSS px) the page asks for a larger window instead of showing tiny clips
+  const MIN_CLIP_W_HIDPI = 200;              // the same on screens with 2 or more device pixels per CSS px (phones)
+  const COMPACT_H = 500;                     // a viewport lower than this is a phone on its side: tighter layout, reference between the two clips
   const WARN_W = 900;                        // "your window is small" note on the instruction pages
   const WARN_H = 600;
 
@@ -40,7 +43,10 @@
   const URLP = new URLSearchParams(location.search);
   const TEST = URLP.get('test') === '1';
   const MINVIEW_S = TEST && URLP.get('minview') !== null && isFinite(parseFloat(URLP.get('minview'))) ? Math.max(0, parseFloat(URLP.get('minview'))) : null;
+  const DEBUG = TEST && URLP.get('debug') === '1';
   const NATIVE_W = SPEC.clip.width;
+  const TOUCH = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  const QUESTION_ROW = SPEC.questions.with_reference_row || 'Which video, left or right, looks more like the <b>reference</b> in the middle?';
   if (TEST) {
     banner.hidden = false;
     document.body.classList.add('has-banner');
@@ -106,12 +112,13 @@
   const TRIAL_COLS = ['trial_type', 'task', 'trial_index', 'trial_id', 'block', 'has_reference', 'kind', 'group', 'scene', 'repeat_of',
                       'left_file', 'right_file', 'ref_file', 'response', 'chose_side', 'chose_file',
                       'rt_ms', 'rt_since_display_ms', 'rt_since_enabled_ms', 'loops_watched', 'time_elapsed',
-                      'trial_viewport_w', 'trial_viewport_h', 'video_css_w', 'video_css_h', 'after_resume'];
+                      'trial_viewport_w', 'trial_viewport_h', 'layout', 'video_css_w', 'video_css_h', 'after_resume'];
   const DIAG_SESSION_COLS = ['session_start_utc', 'user_agent', 'screen_w', 'screen_h'];
   const DIAG_TRIAL_COLS = ['response_device', 'response_key', 'early_responses', 'loops_completed', 'view_ms', 't_trial_start_utc', 't_playback_utc',
                            't_response_utc', 'load_wait_ms', 'start_latency_ms', 'trial_dpr', 'fullscreen', 'tab_hidden_count', 'tab_hidden_ms',
                            'resize_count', 'window_too_small_ms', 'stall_events', 'stall_ms', 'waiting_events', 'dropped_frames', 'total_frames',
-                           'hard_resyncs', 'rate_corrections', 'max_drift_ms', 'mean_abs_drift_ms', 'max_start_offset_ms', 'video_errors', 'load_retries'];
+                           'hard_resyncs', 'rate_corrections', 'max_drift_ms', 'mean_abs_drift_ms', 'max_start_offset_ms', 'start_passes', 'first_pass_offset_ms',
+                           'video_errors', 'load_retries'];
 
   function csvCell(v) {
     if (v === null || v === undefined) return '';
@@ -271,15 +278,30 @@
   function fit() {
     const stage = $('.stage');
     if (!stage) { layout = null; return null; }
-    const rows = stage.classList.contains('with-ref') ? 2 : 1;
+    const hasRef = stage.classList.contains('with-ref');
+    const compact = window.innerHeight < COMPACT_H;
+    const row = hasRef && compact;              // no room for the reference above the pair: put it between the two clips
+    stage.classList.toggle('compact', compact);
+    stage.classList.toggle('ref-row', row);
+    const name = !hasRef ? 'pair' : (row ? 'ref_row' : 'ref_stack');
+    const q = $('#question', stage);
+    if (q.dataset.layout !== name) {
+      q.dataset.layout = name;
+      q.innerHTML = !hasRef ? SPEC.questions.no_reference : (row ? QUESTION_ROW : SPEC.questions.with_reference);
+    }
+    const rows = hasRef && !row ? 2 : 1;
+    const cols = row ? 3 : 2;
+    const gap = compact ? 12 : 24;
+    const pad = compact ? 8 : 16;
+    stage.style.setProperty('--gap', gap + 'px');
     stage.style.setProperty('--vw', '160px');
     stage.style.setProperty('--vh', '90px');
     const overhead = $('.topbar', stage).offsetHeight + $('.stage-inner', stage).offsetHeight - rows * 90;
     const availH = window.innerHeight - (banner.hidden ? 0 : banner.offsetHeight) - overhead - 2;
-    const availW = window.innerWidth - 32 - 24;
-    let w = Math.min(NATIVE_W, Math.floor(availW / 2), Math.floor((availH / rows) * 16 / 9));
+    const availW = window.innerWidth - 2 * pad - (cols - 1) * gap;
+    let w = Math.min(NATIVE_W, Math.floor(availW / cols), Math.floor((availH / rows) * 16 / 9));
     w = Math.floor(w / 16) * 16;                // multiples of 16 x 9: whole pixels, exact aspect
-    const tooSmall = w < MIN_CLIP_W;
+    const tooSmall = w < (window.devicePixelRatio >= 2 ? MIN_CLIP_W_HIDPI : MIN_CLIP_W);
     w = Math.max(w, 160);
     stage.style.setProperty('--vw', w + 'px');
     stage.style.setProperty('--vh', (w * 9 / 16) + 'px');
@@ -292,7 +314,7 @@
     const r = $('#box-left', stage).getBoundingClientRect();
     inner.style.left = (Math.round(r.left) - r.left) + 'px';
     inner.style.top = (Math.round(r.top) - r.top) + 'px';
-    layout = { w: w, h: w * 9 / 16, tooSmall: tooSmall };
+    layout = { w: w, h: w * 9 / 16, tooSmall: tooSmall, name: name };
     return layout;
   }
 
@@ -300,6 +322,11 @@
   function syncPause() {
     const blocked = !!(stageActive && layout && layout.tooSmall);
     blocker.hidden = !blocked;
+    if (blocked) {                               // a phone held upright only has to be turned
+      const rotate = TOUCH && window.innerHeight > window.innerWidth;
+      $('#blocker-rotate').hidden = !rotate;
+      $('#blocker-small').hidden = rotate;
+    }
     if (!cur) return;
     const t = performance.now();
     if (blocked && cur.blockedAt === null) cur.blockedAt = t;
@@ -312,11 +339,13 @@
     if (!want && cur.wake) { const w = cur.wake; cur.wake = null; w(); }
   }
 
-  window.addEventListener('resize', () => {
+  function onResize() {
     if (cur) cur.resize_count += 1;
     fit();
     syncPause();
-  });
+  }
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', () => { setTimeout(onResize, 300); });   // iOS reports the new size late
   document.addEventListener('visibilitychange', () => {
     if (cur) {
       const t = performance.now();
@@ -357,6 +386,19 @@
 
   function showConsent() {
     show(CONSENT_HTML);
+    // "Yes, I agree" unlocks (and turns green) once the form has been scrolled to its end.
+    const box = $('#consent-box');
+    const agree = $('#agree');
+    const atEnd = () => {
+      if (box.scrollTop + box.clientHeight < box.scrollHeight - 8) return;
+      agree.disabled = false;
+      $('#consent-hint').hidden = true;
+      box.removeEventListener('scroll', atEnd);
+      window.removeEventListener('resize', atEnd);
+    };
+    box.addEventListener('scroll', atEnd, { passive: true });
+    window.addEventListener('resize', atEnd);
+    atEnd();
     $('#decline').onclick = () => {
       show(card('<p>You chose not to take part. Nothing was recorded. You can close this tab.</p>'));
     };
@@ -388,22 +430,29 @@
   }
 
   function introScreen(which) {
-    const small = window.innerWidth < WARN_W || window.innerHeight < WARN_H;
+    const small = !TOUCH && (window.innerWidth < WARN_W || window.innerHeight < WARN_H);
     const smallNote = small ? '<p class="note">Your browser window is small. If you can, make it larger or use a laptop or desktop.</p>' : '';
-    const keys = '<p class="note">You can also answer with the <kbd>&larr;</kbd> and <kbd>&rarr;</kbd> keys.</p>';
+    const turnNote = TOUCH && window.innerHeight > window.innerWidth ? '<p><b>Please turn your phone sideways now.</b> The videos are shown side by side.</p>' : '';
+    const keys = TOUCH ? '' : '<p class="note">You can also answer with the <kbd>&larr;</kbd> and <kbd>&rarr;</kbd> keys.</p>';
+    const tap = TOUCH ? 'tap' : 'click';
+    const Tap = TOUCH ? 'Tap' : 'Click';
+    const refRow = Math.min(window.innerWidth, window.innerHeight) < COMPACT_H;       // the layout a phone on its side gets
     const once = '<p>The buttons become active after the videos have played once. There are no right or wrong answers; go with your impression.</p>';
     let body;
     if (which === 1) {
       body = '<p class="lead">You will watch pairs of short, silent water animations, played side by side and looping.</p>' +
-             '<p>For each pair, click <b>Left</b> or <b>Right</b> for the video that looks more like <b>real water</b>.</p>' + once + keys + smallNote;
+             '<p>For each pair, ' + tap + ' <b>Left</b> or <b>Right</b> for the video that looks more like <b>real water</b>.</p>' + once + keys + turnNote + smallNote;
     } else if (which === 2) {
-      body = '<p class="lead">Part 2.</p><p>Now a <b>reference</b> video plays at the top, with two videos below it.</p>' +
-             '<p>Click <b>Left</b> or <b>Right</b> for the lower video that looks more like the reference.</p>' + smallNote;
+      body = '<p class="lead">Part 2.</p>' +
+             (refRow ? '<p>Now a <b>reference</b> video plays in the middle, with one video on each side of it.</p>' +
+                       '<p>' + Tap + ' <b>Left</b> or <b>Right</b> for the video that looks more like the reference.</p>'
+                     : '<p>Now a <b>reference</b> video plays at the top, with two videos below it.</p>' +
+                       '<p>' + Tap + ' <b>Left</b> or <b>Right</b> for the lower video that looks more like the reference.</p>') + turnNote + smallNote;
     } else {
       body = '<p class="lead">You will watch pairs of short, silent water animations, played side by side and looping.</p>' +
-             '<p>In some trials there are only the two videos: click <b>Left</b> or <b>Right</b> for the one that looks more like <b>real water</b>.</p>' +
-             '<p>In other trials a <b>reference</b> video plays at the top: click <b>Left</b> or <b>Right</b> for the lower video that looks more like the reference. ' +
-             'The question above the videos always says which.</p>' + once + keys + smallNote;
+             '<p>In some trials there are only the two videos: ' + tap + ' <b>Left</b> or <b>Right</b> for the one that looks more like <b>real water</b>.</p>' +
+             '<p>In other trials a <b>reference</b> video plays as well: ' + tap + ' <b>Left</b> or <b>Right</b> for the video that looks more like the reference. ' +
+             'The question above the videos always says which.</p>' + once + keys + turnNote + smallNote;
     }
     const fs = document.documentElement.requestFullscreen ? '<button class="btn" id="fs">Full screen on / off</button>' : '';
     show(card(body + '<div class="btns"><button class="btn primary" id="go">' + (which === 2 ? 'Continue' : 'Start') + '</button>' + fs + '</div>'));
@@ -506,10 +555,10 @@
       '<div class="stage ' + cls + '"><div class="topbar"><span class="count" id="count"></span>' +
       '<div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-label="Progress"><i></i></div>' +
       (document.documentElement.requestFullscreen ? '<button class="ghost" id="fs" tabindex="-1">Full screen</button>' : '') + '</div>' +
-      '<div class="stage-fill"><div class="stage-inner"><p class="question" id="question"></p>' +
-      (hasRef ? '<div class="ref-row"><figure class="ref"><figcaption class="cap">Reference</figcaption><div class="vbox" id="box-ref"></div></figure></div>' : '') +
-      '<div class="pair-row"><figure><div class="vbox" id="box-left"></div><button class="choice" id="btn-left" disabled>Left <kbd>&larr;</kbd></button></figure>' +
-      '<figure><div class="vbox" id="box-right"></div><button class="choice" id="btn-right" disabled>Right <kbd>&rarr;</kbd></button></figure></div>' +
+      '<div class="stage-fill"><div class="stage-inner"><p class="question" id="question"></p><div class="clips">' +
+      (hasRef ? '<figure class="ref"><figcaption class="cap">Reference</figcaption><div class="vbox" id="box-ref"></div></figure>' : '') +
+      '<figure class="cand-left"><div class="vbox" id="box-left"></div><button class="choice" id="btn-left" disabled>Left <kbd>&larr;</kbd></button></figure>' +
+      '<figure class="cand-right"><div class="vbox" id="box-right"></div><button class="choice" id="btn-right" disabled>Right <kbd>&rarr;</kbd></button></figure></div>' +
       '<p class="hint" id="hint"></p></div></div><div class="stage-msg" id="stage-msg"></div></div>';
     stage = $('.stage');
     if ($('#fs')) $('#fs').onclick = (e) => { toggleFullscreen(); e.currentTarget.blur(); };
@@ -562,14 +611,14 @@
     const p = session.plan[idx];
     const t = TRIAL[p.id];
     const n = session.plan.length;
-    ensureStage(t.has_ref);
+    const stage = ensureStage(t.has_ref);
     stageActive = true;
     clearBoxes();
+    stage.classList.add('covered');             // the clips stay hidden until they are confirmed to run together
     $('#count').textContent = (idx + 1) + ' / ' + n;
     $('#progress').firstElementChild.style.width = (100 * idx / n) + '%';
     $('#progress').setAttribute('aria-valuemax', n);
     $('#progress').setAttribute('aria-valuenow', idx);
-    $('#question').innerHTML = t.has_ref ? SPEC.questions.with_reference : SPEC.questions.no_reference;
     $('#hint').textContent = 'The buttons become active after the videos have played once.';
     const btnL = $('#btn-left');
     const btnR = $('#btn-right');
@@ -612,6 +661,7 @@
       fps: SPEC.clip.fps, frames: SPEC.clip.frames,
       onLoop: (k) => { if (MINVIEW_S === null && k >= SPEC.settings.min_view_loops) enable(); },
       onEvent: (type, d) => {
+        if (type === 'cover') stage.classList.toggle('covered', d.on);
         if (type === 'video_error') c.video_errors += 1;
         if (type === 'restart_failed') startFailed(c, new Error(d.message));
       },
@@ -637,7 +687,6 @@
     const tPlay = c.group.S.first_playback_at;
     let poll = 0;
     if (MINVIEW_S !== null) poll = setInterval(() => { if (c.group.stats().view_ms >= MINVIEW_S * 1000) enable(); }, 50);
-    setTimeout(() => prepare(idx + 1), 500);
 
     const resp = await answered;
     clearInterval(poll);
@@ -653,7 +702,8 @@
       rt_ms: Math.round(resp.t - tPlay),                           // from the first confirmed playback of all clips of the trial
       rt_since_display_ms: Math.round(resp.t - tStart), rt_since_enabled_ms: Math.round(resp.t - c.tEnabled),
       loops_watched: Math.round(st.loops_watched * 1000) / 1000, time_elapsed: Math.round(elapsed()),
-      trial_viewport_w: window.innerWidth, trial_viewport_h: window.innerHeight, video_css_w: layout ? layout.w : null, video_css_h: layout ? layout.h : null,
+      trial_viewport_w: window.innerWidth, trial_viewport_h: window.innerHeight, layout: layout ? layout.name : '',
+      video_css_w: layout ? layout.w : null, video_css_h: layout ? layout.h : null,
       after_resume: !!session.resume_pending,
     };
     if (RECORD_DIAGNOSTICS) {
@@ -665,7 +715,8 @@
         window_too_small_ms: Math.round(c.blocked_ms), stall_events: st.stall_events, stall_ms: Math.round(st.stall_ms), waiting_events: st.waiting_events,
         dropped_frames: st.dropped_frames, total_frames: st.total_frames, hard_resyncs: st.hard_resyncs, rate_corrections: st.rate_corrections,
         max_drift_ms: r1(st.max_drift_ms), mean_abs_drift_ms: st.mean_abs_drift_ms === null ? null : Math.round(st.mean_abs_drift_ms * 100) / 100,
-        max_start_offset_ms: r1(st.max_start_offset_ms), video_errors: c.video_errors, load_retries: c.load_retries,
+        max_start_offset_ms: r1(st.max_start_offset_ms), start_passes: st.start_passes, first_pass_offset_ms: r1(st.first_pass_offset_ms),
+        video_errors: c.video_errors, load_retries: c.load_retries,
       });
     }
     session.resume_pending = false;
@@ -683,6 +734,7 @@
     await sleep(120);
     vids.forEach(freeVideo);
     clearBoxes();
+    prepare(idx + 1);                           // only now: nothing else is decoded while the clips of a trial play
     btnL.classList.remove('chosen');
     btnR.classList.remove('chosen');
     $('#progress').firstElementChild.style.width = (100 * (idx + 1) / n) + '%';
@@ -716,6 +768,27 @@
     window.__afc = { session: () => session, current: () => cur, layout: () => layout, csv: () => toCSV(),
                      plan: (seed, opts) => AFCPlan.makePlan(TRIALS, seed, Object.assign({ order: SPEC.settings.order, minRepeatGap: SPEC.settings.min_repeat_gap,
                                                                                           avoidAdjacentSameScene: SPEC.settings.avoid_adjacent_same_scene }, opts || {})) };
+  }
+
+  if (DEBUG) {
+    const panel = document.createElement('pre');
+    panel.id = 'debug';
+    document.body.appendChild(panel);
+    const log = [];
+    let seen = -1;
+    setInterval(() => {
+      let line = 'no trial';
+      if (cur && cur.group) {
+        const st = cur.group.stats();
+        line = 'trial ' + (cur.idx + 1) + ' ' + (layout ? layout.name + ' ' + layout.w + 'x' + layout.h : '') + ' dpr ' + window.devicePixelRatio +
+               ' | start passes ' + st.start_passes + ', first pass ' + r1(st.first_pass_offset_ms) + ' ms apart, shown at ' + r1(st.max_start_offset_ms) + ' ms' +
+               ' | resyncs ' + st.hard_resyncs + ' drift max ' + r1(st.max_drift_ms) + ' ms rate fixes ' + st.rate_corrections +
+               ' | stalls ' + st.stall_events + ' dropped ' + st.dropped_frames + '/' + st.total_frames + ' loops ' + st.loops_watched.toFixed(1);
+        if (cur.idx !== seen) { seen = cur.idx; log.unshift(''); }
+        log[0] = line;
+      }
+      panel.textContent = 'DEBUG ' + window.innerWidth + 'x' + window.innerHeight + (TOUCH ? ' touch' : '') + '\n' + log.slice(0, 4).join('\n');
+    }, 250);
   }
 
   // ---------------------------------------------------------------- start

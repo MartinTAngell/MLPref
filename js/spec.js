@@ -1,6 +1,6 @@
 /* GENERATED: do not edit by hand. */
 window.AFC_SPEC = {
- "build_id": "5e5ba1f37c",
+ "build_id": "b81b7db4f1",
  "clip": {
   "fps": 25,
   "frames": 111,
@@ -11,7 +11,8 @@ window.AFC_SPEC = {
  "media_dir": "media/",
  "questions": {
   "no_reference": "Which video looks more like <b>real water</b>?",
-  "with_reference": "Which of the two lower videos looks more like the <b>reference</b> at the top?"
+  "with_reference": "Which of the two lower videos looks more like the <b>reference</b> at the top?",
+  "with_reference_row": "Which video, left or right, looks more like the <b>reference</b> in the middle?"
  },
  "settings": {
   "order": "blocked",

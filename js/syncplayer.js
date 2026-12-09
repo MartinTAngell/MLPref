@@ -6,13 +6,18 @@
  *   g.pause('tab_hidden'); g.resume(); g.destroy();
  *
  * How the lock is kept (no library, no `loop` attribute):
- *   start     all clips are paused, sought to 0, and play() is called on all in one task.
+ *   start     all clips are paused, sought to 0, and play() is called on all in one task. The first play() of a clip
+ *             can lag by hundreds of ms while its decoder starts (iOS Safari), so the clips of a trial would start
+ *             raggedly and then be reset. The first start, and every start after an interruption, therefore runs
+ *             behind covers ('cover' events): if the clips do not start within `startTolMs` of each other they are
+ *             started again, now warm, up to `maxStartPasses` times, and only then shown.
  *   loop      when the clips end (all of them, or 120 ms after the first) they are paused, sought to 0 and started
  *             together again, so an offset can never accumulate over loops.
  *   drift     every display frame the followers' currentTime is compared with the leader's (the first clip). The
  *             smoothed offset is steered back with a small playbackRate change (proportional, at most +-25 %), which
  *             does not glitch like a seek does (these clips have ONE keyframe, so a mid-clip seek decodes from frame 0).
- *             An offset above `hardMs` (default 200 ms, i.e. after a stall) restarts the loop for all clips.
+ *             An offset above `hardMs` (default 200 ms, i.e. after a stall) restarts the loop for all clips, behind
+ *             the covers.
  *   measure   stats() reports the largest and mean offset between the clips' media clocks. That equal clocks mean
  *             equal frames on screen was checked outside the page, with screenshots of three copies of a clip that
  *             has a burnt-in frame counter. (An in-page measure with requestVideoFrameCallback was tried and dropped:
@@ -27,12 +32,13 @@
   function SyncGroup(videos, opts) {
     this.videos = videos.slice();
     this.o = Object.assign({ fps: 25, frames: 111, deadbandMs: 2, gain: 6, maxRateDelta: 0.25, hardMs: 200, settleMs: 400,
-                             endGraceMs: 120, stallMs: 250, stallRestartMs: 2000, onLoop: null, onEvent: null }, opts || {});
+                             endGraceMs: 120, stallMs: 250, stallRestartMs: 2000, startTolMs: 45, maxStartPasses: 4,
+                             onLoop: null, onEvent: null }, opts || {});
     this.duration = this.o.frames / this.o.fps;
     this.state = 'idle';                       // idle | starting | playing | restarting | paused | destroyed
     this.S = { loops_completed: 0, loops_started: 0, hard_resyncs: 0, rate_corrections: 0, waiting_events: 0, stalled_events: 0,
                error_events: 0, stall_events: 0, stall_ms: 0, max_drift_ms: 0, sum_abs_drift_ms: 0, n_drift: 0, max_start_offset_ms: 0,
-               view_ms: 0, pauses: 0, paused_ms: 0, play_rejections: 0,
+               view_ms: 0, pauses: 0, paused_ms: 0, play_rejections: 0, start_passes: 0, first_pass_offset_ms: null,
                first_playback_at: null, last_start_latency_ms: null };
     this._ema = this.videos.map(() => null);
     this._raf = 0;
@@ -97,12 +103,10 @@
     });
   };
 
-  /* (Re)start all clips from frame 0. Resolves once every clip is confirmed playing. */
-  SyncGroup.prototype._restart = function (why) {
+  /* Pause all clips, seek them to frame 0 and play them. Resolves, once every clip is confirmed playing (play() resolved
+     and currentTime moved), with how far apart they started. */
+  SyncGroup.prototype._startAll = function (gen) {
     const self = this;
-    const gen = ++this._gen;
-    this.state = this.S.first_playback_at === null ? 'starting' : 'restarting';
-    this._endSeenAt = null;
     this.videos.forEach((v) => { try { v.pause(); } catch (e) { /* ignore */ } });
     const t0 = now();
     return this._seekAllToZero().then(() => {
@@ -112,27 +116,63 @@
       const t = now();
       const times = self.videos.map((v) => v.currentTime);
       const off = Math.max.apply(null, times.map((x) => Math.abs(x - times[0]))) * 1000;
-      self.S.max_start_offset_ms = Math.max(self.S.max_start_offset_ms, off);
-      self.S.last_start_latency_ms = t - t0;
-      self.S.loops_started += 1;
-      self._ema = self.videos.map(() => null);
-      self._loopStartAt = t;
-      self._lastLeaderTime = times[0];
-      self._lastAdvanceAt = t;
-      self._stallOpen = false;
-      self.state = 'playing';
-      if (self.S.first_playback_at === null) self.S.first_playback_at = t;
-      if (!self._raf) self._raf = requestAnimationFrame(self._tick);
-      self._emit('loop_start', { why: why, start_offset_ms: off, latency_ms: t - t0, loop: self.S.loops_started });
+      return { t: t, times: times, off: off, latency: t - t0 };
     });
   };
 
-  SyncGroup.prototype.start = function () { return this._restart('start'); };
+  /* The clips run together from now on: reset the loop's bookkeeping. */
+  SyncGroup.prototype._begin = function (why, r) {
+    const S = this.S;
+    S.max_start_offset_ms = Math.max(S.max_start_offset_ms, r.off);
+    S.last_start_latency_ms = r.latency;
+    S.loops_started += 1;
+    this._ema = this.videos.map(() => null);
+    this._loopStartAt = r.t;
+    this._lastLeaderTime = r.times[0];
+    this._lastAdvanceAt = r.t;
+    this._stallOpen = false;
+    this.state = 'playing';
+    if (S.first_playback_at === null) S.first_playback_at = r.t;
+    if (!this._raf) this._raf = requestAnimationFrame(this._tick);
+    this._emit('loop_start', { why: why, start_offset_ms: r.off, latency_ms: r.latency, loop: S.loops_started });
+  };
+
+  /* Next loop: one pass, in view (the clips are warm, and a small offset is steered out by the drift control). */
+  SyncGroup.prototype._restart = function (why) {
+    const self = this;
+    const gen = ++this._gen;
+    this.state = 'restarting';
+    this._endSeenAt = null;
+    return this._startAll(gen).then((r) => self._begin(why, r));
+  };
+
+  /* First start and every start after an interruption: behind the covers, repeated until the clips start together. */
+  SyncGroup.prototype._alignedStart = function (why) {
+    const self = this;
+    const o = this.o;
+    const gen = ++this._gen;
+    this.state = this.S.first_playback_at === null ? 'starting' : 'restarting';
+    this._endSeenAt = null;
+    this._emit('cover', { on: true });
+    let passes = 0;
+    const pass = () => self._startAll(gen).then((r) => {
+      passes += 1;
+      self.S.start_passes += 1;
+      if (self.S.first_pass_offset_ms === null) self.S.first_pass_offset_ms = r.off;
+      if (r.off > o.startTolMs && passes < o.maxStartPasses) return pass();
+      self._begin(why, r);
+      self._emit('cover', { on: false });
+      return undefined;
+    });
+    return pass();
+  };
+
+  SyncGroup.prototype.start = function () { return this._alignedStart('start'); };
 
   SyncGroup.prototype._hardResync = function (why) {
     this.S.hard_resyncs += 1;
     this._emit('hard_resync', { why: why });
-    this._restart('resync:' + why).catch((e) => { if (e.message !== 'superseded') this._emit('restart_failed', { message: e.message }); });
+    this._alignedStart('resync:' + why).catch((e) => { if (e.message !== 'superseded') this._emit('restart_failed', { message: e.message }); });
   };
 
   SyncGroup.prototype._tick = function (t) {
@@ -185,7 +225,7 @@
         S.sum_abs_drift_ms += a;
         S.n_drift += 1;
       }
-      if (Math.abs(e) * 1000 > o.hardMs) { this._hardResync('drift'); return; }
+      if (settled && Math.abs(e) * 1000 > o.hardMs) { this._hardResync('drift'); return; }   // never in the first moments of a loop
       let rate = 1;
       if (Math.abs(e) * 1000 > o.deadbandMs) rate = Math.min(1 + o.maxRateDelta, Math.max(1 - o.maxRateDelta, 1 - o.gain * e));
       rate = Math.round(rate * 100) / 100;
@@ -197,7 +237,7 @@
 
   };
 
-  /* Pause all clips (tab hidden, window too small ...). resume() restarts the loop from frame 0. */
+  /* Pause all clips (tab hidden, window too small ...). resume() restarts the loop from frame 0, behind the covers. */
   SyncGroup.prototype.pause = function (why) {
     if (this.state === 'destroyed' || this.state === 'paused') return;
     this._gen += 1;
@@ -212,7 +252,7 @@
     if (this.state !== 'paused') return Promise.resolve();
     if (this._pausedAt !== null) { this.S.paused_ms += now() - this._pausedAt; this._pausedAt = null; }
     this.state = 'restarting';
-    return this._restart('resume');
+    return this._alignedStart('resume');
   };
 
   SyncGroup.prototype.loopsWatched = function () {
